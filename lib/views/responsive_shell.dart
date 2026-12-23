@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../components/log_panel.dart';
+import '../services/login_store.dart';
 import '../services/session.dart';
 import '../services/toaster.dart';
 import '../src/rust/third_party/lnu_elytra/flutter.dart';
@@ -24,6 +25,8 @@ class ResponsiveShell extends StatefulWidget {
 }
 
 class _ResponsiveShellState extends State<ResponsiveShell> {
+  // Preserve the form and in-flight login when the window crosses the breakpoint.
+  final _loginPage = LoginPage(key: GlobalKey(), store: LoginStore());
   int _mobileTabIndex = 0;
   bool _checkingLogin = false;
 
@@ -106,11 +109,11 @@ class _ResponsiveShellState extends State<ResponsiveShell> {
 
   // ── Desktop login: login form + log panel side by side ──
   Widget _buildDesktopLoginLayout() {
-    return const Scaffold(
+    return Scaffold(
       body: Row(
         children: [
-          Expanded(child: LoginPage()),
-          ImprovedLogPanel(),
+          Expanded(child: _loginPage),
+          const ImprovedLogPanel(),
         ],
       ),
     );
@@ -121,10 +124,7 @@ class _ResponsiveShellState extends State<ResponsiveShell> {
     return Scaffold(
       body: IndexedStack(
         index: _mobileTabIndex,
-        children: [
-          const LoginPage(),
-          const ImprovedLogPanel(showDivider: false),
-        ],
+        children: [_loginPage, const ImprovedLogPanel(showDivider: false)],
       ),
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: _mobileTabIndex,

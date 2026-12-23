@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/endpoint.dart';
+import '../../services/login_store.dart';
 import '../../services/session.dart';
 import '../../services/toaster.dart';
 import '../../src/rust/third_party/lnu_elytra/flutter.dart';
@@ -10,9 +11,15 @@ import '../../src/rust/third_party/lnu_elytra/flutter.dart';
 ///
 /// Collects credentials, builds a new client for the selected endpoint and
 /// logs in, then attaches it to the global [session] upon confirmation.
-/// No data is persisted.
 class LoginPage extends StatefulWidget {
-  const LoginPage({super.key});
+  const LoginPage({
+    super.key,
+    required this.store,
+    this.createClient = FClient.newWithBase,
+  });
+
+  final LoginStore store;
+  final Future<FClient> Function({required String backend}) createClient;
 
   @override
   State<LoginPage> createState() => _LoginPageState();
@@ -27,11 +34,89 @@ class _LoginPageState extends State<LoginPage> {
   final _passCtrl = TextEditingController();
   final _cookieCtrl = TextEditingController();
 
-  bool _busy = false;
+  bool _busy = true;
+  bool _remember = false;
+  bool _autoLogin = false;
+  bool _autofilled = false;
+  SavedLogin? _saved;
   String? _error;
 
   // Currently selected endpoint
   Endpoint _selectedEndpoint = kPresetEndpoints.first;
+
+  @override
+  void initState() {
+    super.initState();
+    _restoreLogin();
+  }
+
+  Future<void> _restoreLogin() async {
+    final startup = widget.store.takeStartup();
+    try {
+      final saved = await widget.store.read();
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        if (saved == null) return;
+        _saved = saved;
+        _selectedEndpoint = saved.endpoint;
+        _userCtrl.text = saved.username;
+        _passCtrl.text = saved.password;
+        _autofilled = true;
+        _remember = true;
+        _autoLogin = saved.autoLogin;
+      });
+      if (startup && _autoLogin) await _submit(automatic: true);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = '无法读取已保存的登录信息，请手动登录';
+      });
+    }
+  }
+
+  // Opting out takes effect immediately, even if the user never logs in again.
+  // Enabling either option is only persisted after manual account confirmation.
+  Future<void> _setOptions({required bool remember, required bool auto}) async {
+    if (_busy) return;
+    final saved = _saved;
+    if (saved != null && (!remember || (saved.autoLogin && !auto))) {
+      setState(() => _busy = true);
+      try {
+        if (remember) {
+          final updated = saved.withoutAutoLogin();
+          await widget.store.save(updated);
+          _saved = updated;
+        } else {
+          await widget.store.clear();
+          _saved = null;
+        }
+      } catch (_) {
+        if (mounted) setState(() => _error = '无法更新已保存的登录信息，请重试');
+        return;
+      } finally {
+        if (mounted) setState(() => _busy = false);
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _remember = remember;
+      _autoLogin = auto;
+      _error = null;
+    });
+  }
+
+  void _changeEndpoint(Endpoint endpoint) {
+    if (endpoint.url == _selectedEndpoint.url) return;
+    setState(() {
+      _selectedEndpoint = endpoint;
+      _passCtrl.clear();
+      _cookieCtrl.clear();
+      _autofilled = false;
+      _error = null;
+    });
+  }
 
   @override
   void dispose() {
@@ -41,7 +126,8 @@ class _LoginPageState extends State<LoginPage> {
     super.dispose();
   }
 
-  Future<void> _submit() async {
+  Future<void> _submit({bool automatic = false}) async {
+    if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -49,66 +135,65 @@ class _LoginPageState extends State<LoginPage> {
 
     try {
       final isPassword = _mode == _LoginMode.password;
-
-      // Validate input — username is only required for password login.
-      if (isPassword && _userCtrl.text.trim().isEmpty) {
-        throw const _Invalid('请输入账号');
-      }
+      final username = _userCtrl.text.trim();
+      final password = _passCtrl.text;
+      final cookies = _cookieCtrl.text.trim();
       if (isPassword) {
-        if (_passCtrl.text.isEmpty) {
-          throw const _Invalid('请输入密码');
-        }
-      } else {
-        if (_cookieCtrl.text.trim().isEmpty) {
-          throw const _Invalid('请输入 Cookie');
-        }
+        if (username.isEmpty) throw const _Invalid('请输入账号');
+        if (password.isEmpty) throw const _Invalid('请输入密码');
+      } else if (cookies.isEmpty) {
+        throw const _Invalid('请输入 Cookie');
       }
 
-      // Build a new client for the selected endpoint and log in.
-      final client = await FClient.newWithBase(backend: _selectedEndpoint.url);
-
+      final client = await widget.createClient(backend: _selectedEndpoint.url);
       if (isPassword) {
-        await client.login(
-          username: _userCtrl.text.trim(),
-          password: _passCtrl.text,
-        );
+        await client
+            .login(username: username, password: password)
+            .timeout(const Duration(seconds: 30));
       } else {
-        await client.insertCookies(cookies: _cookieCtrl.text.trim());
+        await client.insertCookies(cookies: cookies);
       }
 
-      // Verify and retrieve account info
-      final accountInfo = await client.checkLogin();
+      final accountInfo = await client.checkLogin().timeout(
+        const Duration(seconds: 30),
+      );
       if (!mounted) return;
 
-      final confirmed = await _confirmAccount(accountInfo);
-      if (!mounted) return;
-
-      if (confirmed == true) {
-        // A previous session may still be draining an uncancellable bridge
-        // request after logout. Do not bind this new client until it is done.
-        await session.waitForIdle();
+      // Only skip the prompt for the exact account previously confirmed.
+      if (!automatic || accountInfo != _saved?.account) {
+        final confirmed = await _confirmAccount(accountInfo);
         if (!mounted) return;
+        if (confirmed != true) throw const _Invalid('已取消登录');
 
-        // Attach the client to the global session.
-        // For cookie login, the username comes from the server response.
-        final username = isPassword ? _userCtrl.text.trim() : accountInfo;
-        session.attachClient(username, client);
-
-        if (mounted) {
-          setState(() => _error = null);
-        }
-      } else {
-        // User cancelled
-        if (mounted) {
-          setState(() => _error = '已取消登录');
+        if (isPassword && _remember) {
+          final login = SavedLogin(
+            endpoint: _selectedEndpoint,
+            username: username,
+            password: password,
+            account: accountInfo,
+            autoLogin: _autoLogin,
+          );
+          try {
+            await widget.store.save(login);
+            _saved = login;
+          } catch (_) {
+            toaster.error('无法保存登录信息，本次登录仍然有效');
+          }
         }
       }
+
+      // Wait for any uncancellable requests left over from the previous login.
+      await session.waitForIdle();
+      if (!mounted) return;
+      session.attachClient(isPassword ? username : accountInfo, client);
     } on FError catch (e) {
       if (mounted) setState(() => _error = _describe(e));
     } on _Invalid catch (e) {
       if (mounted) setState(() => _error = e.message);
-    } catch (e) {
-      if (mounted) setState(() => _error = '登录失败：$e');
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = automatic ? '自动登录失败，请手动登录' : '登录失败，请检查网络后重试');
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -165,7 +250,7 @@ class _LoginPageState extends State<LoginPage> {
                 alignment: Alignment.centerLeft,
                 child: _EndpointSelector(
                   selectedEndpoint: _selectedEndpoint,
-                  onChanged: (ep) => setState(() => _selectedEndpoint = ep),
+                  onChanged: _changeEndpoint,
                   busy: _busy,
                 ),
               ),
@@ -196,6 +281,12 @@ class _LoginPageState extends State<LoginPage> {
               if (_mode == _LoginMode.password) ...[
                 TextField(
                   controller: _userCtrl,
+                  onChanged: (_) {
+                    if (_autofilled) {
+                      _passCtrl.clear();
+                      _autofilled = false;
+                    }
+                  },
                   enabled: !_busy,
                   maxLines: 1,
                   decoration: const InputDecoration(
@@ -207,6 +298,7 @@ class _LoginPageState extends State<LoginPage> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: _passCtrl,
+                  onChanged: (_) => _autofilled = false,
                   enabled: !_busy,
                   maxLines: 1,
                   obscureText: true,
@@ -218,6 +310,46 @@ class _LoginPageState extends State<LoginPage> {
                     if (!_busy) _submit();
                   },
                 ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    Expanded(
+                      child: CheckboxListTile(
+                        value: _remember,
+                        onChanged: _busy
+                            ? null
+                            : (value) => _setOptions(
+                                remember: value!,
+                                auto: value && _autoLogin,
+                              ),
+                        title: const Text('记住密码'),
+                        controlAffinity: ListTileControlAffinity.leading,
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                      ),
+                    ),
+                    Expanded(
+                      child: CheckboxListTile(
+                        value: _autoLogin,
+                        onChanged: _busy
+                            ? null
+                            : (value) => _setOptions(
+                                remember: value! || _remember,
+                                auto: value,
+                              ),
+                        title: const Text('自动登录'),
+                        controlAffinity: ListTileControlAffinity.leading,
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                      ),
+                    ),
+                  ],
+                ),
+                if (_autoLogin && !_selectedEndpoint.isSecure)
+                  Text(
+                    '当前服务器使用 HTTP，请仅在可信网络中开启自动登录。',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
               ] else ...[
                 TextField(
                   controller: _cookieCtrl,
@@ -375,11 +507,7 @@ class _EndpointSelector extends StatelessWidget {
     final text = value?.trim() ?? '';
     if (text.isEmpty) return '请输入服务器地址';
 
-    final uri = Uri.tryParse(text);
-    final scheme = uri?.scheme.toLowerCase();
-    if (uri == null ||
-        uri.host.isEmpty ||
-        (scheme != 'http' && scheme != 'https')) {
+    if (!Endpoint.isValidUrl(text)) {
       return '请输入完整的 HTTP 或 HTTPS 地址';
     }
     return null;

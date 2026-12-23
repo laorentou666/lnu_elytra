@@ -7,8 +7,7 @@ import '../src/rust/third_party/lnu_elytra/flutter.dart';
 
 /// Single user session: holds the logged-in [FClient] and login state.
 ///
-/// Not persisted — the client and login state exist only in memory;
-/// the user must log in again after a restart.
+/// The client is kept in memory. Automatic login creates a new client.
 class AppSession extends ChangeNotifier {
   /// Username used for login (student ID / account name).
   String? username;

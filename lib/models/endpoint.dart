@@ -4,6 +4,13 @@ class Endpoint {
   final String url;
   const Endpoint(this.label, this.url);
 
+  static bool isValidUrl(String url) {
+    final uri = Uri.tryParse(url);
+    return uri != null &&
+        uri.host.isNotEmpty &&
+        (uri.scheme == 'http' || uri.scheme == 'https');
+  }
+
   Uri? get uri => Uri.tryParse(url);
 
   /// Credentials and cookies are protected in transit only over HTTPS.
