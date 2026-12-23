@@ -56,7 +56,9 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            if (System.getenv("UNSIGNED_ANDROID") != "true") {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 }
